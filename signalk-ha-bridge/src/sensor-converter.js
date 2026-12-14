@@ -288,6 +288,11 @@ class SensorConverter {
       return Number.isSafeInteger(count) && count >= 0 ? String(count) : MISSING;
     }
 
+    if (signalkPath.startsWith('notifications.') && value && typeof value === 'object' && !Array.isArray(value)) {
+      const text = JSON.stringify(value);
+      return text.length <= MAX_STATE_LENGTH ? text : MISSING;
+    }
+
     if (value == null || typeof value === 'object' || value === 'unknown' || value === '') {
       return MISSING;
     }

@@ -7,13 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.5.0] - 2026-12-13
 
+### What changes in Home Assistant
+- For `YD-NMEA2000-udp` sources, device names will change from the provider label to “manufacturer model” when Signal K supplies those details. Device identifiers, unique IDs and topics for existing sensors stay the same.
+- The spurious `navigation_position_latitude` and `navigation_position_longitude` entities created by incomplete or zero fixes stop updating. The combined `navigation_position` sensor may appear if a source previously sent only those fixes.
+- For both great-circle and rhumb-line courses, each `nextPoint.position` update now refreshes three sensors. Separate latitude and longitude sensors may appear for sources that only sent complete fixes. The combined position sensor may appear for sources that only sent incomplete fixes.
+- If a provider sends a simple position object outside `navigation.*` (for example, `sensors.gps.position`), separate coordinate sensors may appear and the old combined sensor stops updating.
+- Old retained discovery topics are left in place. The bridge skips empty or invalid IDs, including dotted-only sources such as `$source: "n2k-output.18"` that Home Assistant rejected. They do not feed the device at address 18.
+
 ### Fixed
 - Position sensors accept zero latitude and longitude. Missing fixes show as unknown and clear both coordinate attributes. GNSS position dilution and individual coordinates no longer trigger JSON template errors.
-- Next-point latitude and longitude now update alongside the combined position. These separate sensors may appear if you previously received only complete fixes.
-- Satellites in view now shows the count. The bridge drops the changing satellite list to keep it out of Home Assistant history. Unsupported objects and readings over 255 characters show as unknown.
-- Device details now come from the active Signal K provider, including `YD-NMEA2000-udp`. Manufacturer and model names may appear in Home Assistant. Working entity IDs stay the same.
-- Empty and invalid discovery IDs are skipped. Previously rejected sources such as `n2k-output.18` use their numeric address. Old retained topics are left in place.
-- The bridge resends discovery when MQTT reconnects or Home Assistant comes online. Readings resume with fresh Signal K updates.
+- Root updates still populate `_name`, `_mmsi` and other fields. Nested notifications keep their JSON text up to 255 characters. Unsupported collections and longer readings show as unknown.
+- Satellites in view now shows the count. The bridge drops the changing satellite list to keep it out of Home Assistant history.
+- If Signal K sources were unavailable at startup, the bridge updates discovery as soon as it learns the device details.
+- The bridge resends discovery when MQTT reconnects or Home Assistant comes online. Events less than three seconds apart share one replay. Readings resume with fresh Signal K updates.
 
 ## [1.4.0] - 2026-04-10
 

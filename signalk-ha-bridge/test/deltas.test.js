@@ -12,6 +12,7 @@ const next = 'navigation.courseGreatCircle.nextPoint.position';
 const dilution = 'navigation.gnss.positionDilution';
 const satellites = 'navigation.gnss.satellitesInView';
 const provider = 'YD-NMEA2000-udp';
+const defaultSource = { source: { label: provider, src: '3' }, $source: provider + '.3' };
 
 function fixture(t, rawMode = false) {
   const config = { homeassistant, sensors, rawMode };
@@ -36,8 +37,11 @@ function fixture(t, rawMode = false) {
     mqtt.client.connected = true;
     mqtt.emit('connected');
   }
-  async function send(values, source = { $source: provider + '.3' }, elapsed = 1000) {
-    now += elapsed;
+  function advance(ms) {
+    now += ms;
+  }
+  async function send(values, source = defaultSource, elapsed = 1000) {
+    advance(elapsed);
     await handle({ updates: [{ ...source, values }] });
   }
 
@@ -50,6 +54,7 @@ function fixture(t, rawMode = false) {
       assert.equal(typeof payload, 'string');
       if (topic.endsWith('/config')) {
         const config = JSON.parse(payload);
+        assert.equal(config.device.via_device, homeassistant.deviceId);
         assert.equal(config.state_topic, topic.replace(/config$/, 'state'));
         assert.deepEqual(options, { qos: 1, retain: true });
         configs.set(config.state_topic, config);
@@ -74,7 +79,7 @@ function fixture(t, rawMode = false) {
         }
       } else {
         assert.equal(config.json_attributes_topic, undefined);
-        assert.doesNotMatch(payload, /^\s*[\[{]/);
+        if (!topic.includes('/notifications_')) assert.doesNotMatch(payload, /^\s*[\[{]/);
         assert.notEqual(payload, 'unknown');
       }
     }
@@ -86,8 +91,51 @@ function fixture(t, rawMode = false) {
   function discoveries() {
     return messages.filter(m => m.topic.endsWith('/config')).map(m => JSON.parse(m.payload));
   }
-  return { registry, mqtt, connect, send, messages, subscriptions, readings, discoveries };
+  return { registry, mqtt, connect, send, advance, messages, subscriptions, readings, discoveries };
 }
+
+test('root objects publish legacy underscore entities while empty IDs are ignored', async t => {
+  const { connect, send, readings, discoveries } = fixture(t);
+  connect();
+  for (const src of ['43', '179']) {
+    await send([
+      { path: '', value: { name: 'Afterglow', mmsi: '367000000' } },
+      { path: '', value: {} }, { path: '', value: null },
+    ], { source: { label: provider, src } });
+  }
+  assert.deepEqual(discoveries().map(c => c.unique_id), [
+    'n2k_src_43__name', 'n2k_src_43__mmsi', 'n2k_src_179__name', 'n2k_src_179__mmsi',
+  ]);
+  assert.deepEqual(readings(), ['Afterglow', '367000000', 'Afterglow', '367000000']);
+  assert.ok(discoveries().every(c => c.state_class === undefined));
+});
+
+test('invalid dates, non-finite raw readings and overflow after conversion become unknown', async t => {
+  const normal = fixture(t);
+  normal.connect();
+  await normal.send([
+    { path: 'navigation.datetime', value: 'not a date' },
+    { path: 'navigation.headingTrue', value: Number.MAX_VALUE, meta: { units: 'rad' } },
+  ]);
+  assert.deepEqual(normal.readings(), ['None', 'None']);
+  assert.equal(normal.discoveries()[0].state_class, undefined);
+  assert.equal(normal.discoveries()[1].state_class, 'measurement');
+  const raw = fixture(t, true);
+  raw.connect();
+  await raw.send([{ path: dilution, value: Infinity }]);
+  assert.deepEqual(raw.readings(), ['None']);
+});
+
+test('notification objects keep their JSON text up to the state limit', async t => {
+  const { connect, send, readings } = fixture(t);
+  connect();
+  const value = { state: 'alert', method: ['visual'], message: '' };
+  value.message = 'x'.repeat(255 - JSON.stringify(value).length);
+  const path = 'notifications.navigation.gnss';
+  await send([{ path, value }]);
+  await send([{ path, value: { ...value, message: value.message + 'x' } }]);
+  assert.deepEqual(readings(), [JSON.stringify(value), 'None']);
+});
 
 test('position stays JSON across missing, zero, valid and malformed fixes', async t => {
   const { connect, send, readings, discoveries } = fixture(t);
@@ -169,9 +217,9 @@ test('provider-qualified metadata preserves legacy numeric and named sensor IDs'
   assert.equal(registry.getDevice(18).model, 'GPS');
   connect();
   const depth = [{ path: 'environment.depth.belowTransducer', value: 0 }];
-  await send(depth, { $source: provider + '.35' });
+  await send(depth, { source: { src: '35', label: provider }, $source: provider + '.35' });
   await send(depth, { source: { label: provider, src: '35', type: 'NMEA2000' } });
-  await send(depth, { source: 'another.provider.18' });
+  await send(depth, { source: { src: '18', label: 'another.provider' } });
   await send(depth, { source: 'derived-data' });
   await send(depth, { source: { src: 'signalk_mqtt_import', label: 'Other' } });
   await send(depth, { source: { src: 0, label: 'n2k-output' } });
@@ -203,21 +251,26 @@ test('unqualified and structured source addresses resolve device metadata', asyn
   assert.deepEqual(discoveries().map(c => c.device.model), ['GPS', 'Depth']);
 });
 
-test('invalid paths and nodes are skipped, dotted N2K addresses use their numeric node', async t => {
-  const { connect, send, messages, discoveries } = fixture(t);
+test('invalid IDs and dotted sources cannot create or overwrite a numeric node', async t => {
+  const { connect, send, messages, discoveries, readings } = fixture(t);
   connect();
   await send(['', null, undefined, 'bad/part', 'bad name', 'bad#', '+'].map(path => ({ path, value: 1 })));
   await send([{ path: 'navigation.log', value: 2 }], { source: 'bad.node' });
-  assert.deepEqual(messages, []);
   await send([{ path: position, value: null }], { $source: 'n2k-output.18' });
+  assert.deepEqual(messages, []);
+  const source = { source: { src: '18', label: provider }, $source: provider + '.18' };
+  await send([{ path: position, value: { latitude: 1, longitude: 2 } }], source);
+  await send([{ path: position, value: null }], { $source: 'n2k-output.18' });
+  await send([{ path: position, value: null }], { $source: provider + '.18' });
   // An aliased path cannot switch a JSON topic back to a scalar.
-  await send([{ path: 'navigation_position', value: 2 }], { source: 'n2k-output.18' });
+  await send([{ path: 'navigation_position', value: 2 }], source);
   assert.equal(messages.length, 2);
+  assert.equal(JSON.parse(readings()[0]).latitude, 1);
   assert.equal(discoveries()[0].unique_id, 'n2k_src_18_navigation_position');
 });
 
 test('offline discovery, reconnect and HA birth replay configs only, even without a fresh delta', async t => {
-  const { connect, send, mqtt, messages, subscriptions, readings } = fixture(t);
+  const { connect, send, advance, mqtt, messages, subscriptions, readings } = fixture(t);
   await send([{ path: position, value: null }]);
   assert.deepEqual(messages, []);
   connect();
@@ -230,17 +283,70 @@ test('offline discovery, reconnect and HA birth replay configs only, even withou
   mqtt.emit('disconnected');
   await send([{ path: dilution, value: 0 }, { path: position, value: null }]);
   assert.equal(messages.length, 2);
+  advance(3000);
   connect();
   assert.deepEqual(subscriptions, ['homeassistant/status', 'homeassistant/status']);
   assert.equal(messages.length, 4);
   assert.deepEqual(messages[2], first);
   assert.equal(JSON.parse(messages[3].payload).unique_id, 'n2k_src_3_navigation_gnss_positionDilution');
+  advance(3000);
   mqtt.emit('message', 'elsewhere/status', Buffer.from('online'));
   mqtt.emit('message', 'homeassistant/status', Buffer.from('offline'));
   assert.equal(messages.length, 4);
   mqtt.emit('message', 'homeassistant/status', Buffer.from('online'));
   assert.deepEqual(messages.slice(4), messages.slice(2, 4));
   assert.equal(readings().length, 1);
+});
+
+test('reconnects and online bursts share one replay, including a quick offline discovery', async t => {
+  const { connect, send, advance, mqtt, messages, readings } = fixture(t);
+  connect();
+  await send([{ path: position, value: null }, { path: dilution, value: 1 }]);
+  const original = messages.filter(m => m.topic.endsWith('/config'));
+  const online = () => mqtt.emit('message', 'homeassistant/status', Buffer.from('online'));
+  const start = messages.length;
+  online();
+  for (let i = 0; i < 10; i++) {
+    advance(200);
+    online();
+    connect();
+  }
+  assert.deepEqual(messages.slice(start), original);
+  mqtt.client.connected = false;
+  await send([{ path: satellites, value: [] }], defaultSource, 100);
+  connect();
+  online();
+  const pending = messages.at(-1);
+  assert.match(pending.topic, /satellitesInView\/config$/);
+  assert.deepEqual(messages.slice(start), [...original, pending]);
+  advance(3000);
+  online();
+  assert.deepEqual(messages.slice(start + 3), [...original, pending]);
+  assert.equal(readings().length, 2);
+});
+
+test('late sources update only fallback device details, even with no new delta', async t => {
+  const { registry, connect, send, advance, mqtt, messages, discoveries, readings } = fixture(t);
+  connect();
+  await send([{ path: dilution, value: 1 }]);
+  const [fallback] = discoveries();
+  assert.equal(fallback.device.name, provider);
+  const sources = { 'n2k-output': { 3: { n2k: { modelId: 'Wrong' } } } };
+  registry.parseDevices(sources);
+  assert.equal(discoveries().length, 1);
+  sources[provider] = { 3: { n2k: { manufacturerCode: 'Acme', modelId: 'GPS' } } };
+  registry.parseDevices(sources);
+  registry.parseDevices(sources);
+  const updated = {
+    ...fallback,
+    device: { ...fallback.device, name: 'Acme GPS', manufacturer: 'Acme', model: 'GPS' },
+  };
+  assert.deepEqual(discoveries(), [fallback, updated]);
+  assert.equal(messages[0].topic, messages[2].topic);
+  advance(3000);
+  mqtt.emit('message', 'homeassistant/status', Buffer.from('online'));
+  assert.deepEqual(discoveries(), [fallback, updated, updated]);
+  assert.deepEqual(readings(), ['1']);
 });
 
 test('raw mode keeps its ID suffix, precision and payload shapes', async t => {

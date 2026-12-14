@@ -1,7 +1,9 @@
 const http = require('http');
+const { EventEmitter } = require('events');
 
-class DeviceRegistry {
+class DeviceRegistry extends EventEmitter {
   constructor(config) {
+    super();
     this.config = config;
     this.devices = new Map();
     this.byAddress = new Map();
@@ -78,6 +80,7 @@ class DeviceRegistry {
         console.log(`  ↳ Source ${provider}.${sourceId}: ${deviceInfo.manufacturer} ${deviceInfo.model}`);
       }
     }
+    this.emit('updated');
   }
 
   /**

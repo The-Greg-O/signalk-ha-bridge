@@ -4,15 +4,13 @@ const PUBLISH_THROTTLE_MS = 1000;
 const QUALIFIED_SOURCE = /^(.+)\.(\d+)$/;
 
 // Preserve 1.4.0's src/label precedence for valid IDs, including its fallback
-// to the label for numeric src 0. Split only previously invalid dotted IDs.
+// to the label for numeric src 0. A dotted label is not a numeric address.
 function resolveSource(update) {
   const raw = update.source || update.$source || {};
   const source = typeof raw === 'string' ? { label: raw } : raw;
-  const id = String(source.src || source.label || 'unknown');
-  const qualified = QUALIFIED_SOURCE.exec(id);
-  const sourceId = qualified?.[2] ?? id;
+  const sourceId = String(source.src || source.label || 'unknown');
   // Signal K can include the full provider.address alongside source.src.
-  const fullSource = qualified || QUALIFIED_SOURCE.exec(update.$source || source.label);
+  const fullSource = QUALIFIED_SOURCE.exec(update.$source || source.label);
   let provider = source.src ? source.label : undefined;
   if (fullSource?.[2] === sourceId) provider = fullSource[1];
   const sourceLabel = provider || source.label || `N2K Source ${sourceId}`;
@@ -27,7 +25,8 @@ function createDeltaHandler(mqttClient, haDiscovery, sensorConverter) {
       const { sourceId, sourceLabel, source } = resolveSource(update);
 
       for (const { path, value, meta } of update.values || []) {
-        if (!path || typeof path !== 'string') continue;
+        // Root objects expand to .name, .mmsi, etc. Validate after expansion.
+        if (typeof path !== 'string') continue;
         const pathsToProcess = expandObjectPaths(path, value);
 
         for (const { path: expandedPath, value: expandedValue } of pathsToProcess) {
