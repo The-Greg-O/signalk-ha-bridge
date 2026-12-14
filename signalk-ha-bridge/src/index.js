@@ -6,6 +6,7 @@ const SignalKClient = require('./signalk-client');
 const HADiscovery = require('./ha-discovery');
 const SensorConverter = require('./sensor-converter');
 const DeviceRegistry = require('./device-registry');
+const createDeltaHandler = require('./delta-handler');
 
 // Catch unhandled promise rejections so they don't silently kill the process
 process.on('unhandledRejection', (reason) => {
@@ -43,13 +44,6 @@ const signalKClient = new SignalKClient(config);
 const deviceRegistry = new DeviceRegistry(config);
 const haDiscovery = new HADiscovery(config, mqttClient, deviceRegistry);
 const sensorConverter = new SensorConverter(config);
-
-// Track discovered sensors
-const discoveredSensors = new Set();
-
-// Track last publish time for throttling (sensorKey -> timestamp)
-const lastPublishTime = new Map();
-const PUBLISH_THROTTLE_MS = 1000; // Publish max once per second per sensor
 
 // Track if device registry is ready
 let deviceRegistryReady = false;
@@ -95,85 +89,11 @@ signalKClient.on('hello', (message) => {
   }
 });
 
+const handleDelta = createDeltaHandler(mqttClient, haDiscovery, sensorConverter);
 signalKClient.on('delta', async (data) => {
+  if (!deviceRegistryReady) return;
   try {
-    // Wait for device registry to load before processing deltas
-    if (!deviceRegistryReady) {
-      return;
-    }
-
-    if (!data || !data.updates || data.updates.length === 0) {
-      return;
-    }
-
-    // Extract context (vessel self identifier)
-    const context = data.context || 'vessels.self';
-
-    // Process each update
-    for (const update of data.updates) {
-      if (!update.values || update.values.length === 0) continue;
-
-      // Extract source information from the update
-      let source = update.source || update.$source || {};
-
-      // Handle string sources (e.g., "derived-data", "defaults")
-      if (typeof source === 'string') {
-        source = { label: source, src: source };
-      }
-
-      const sourceId = source.src || source.label || 'unknown';
-      const sourceLabel = source.label || `N2K Source ${sourceId}`;
-
-      for (const { path, value, meta } of update.values) {
-        // Expand objects into separate entities (e.g., attitude.yaw, attitude.pitch, attitude.roll)
-        const pathsToProcess = expandObjectPaths(path, value);
-
-        for (const { path: expandedPath, value: expandedValue } of pathsToProcess) {
-          // Fetch meta from SignalK REST API if not in delta
-          let metaForPath = meta;
-          if (!metaForPath || Object.keys(metaForPath).length === 0) {
-            metaForPath = await sensorConverter.fetchMeta(expandedPath);
-          }
-
-          // Get or auto-generate sensor configuration (pass meta for proper inference)
-          const sensorConfig = sensorConverter.getSensorConfig(expandedPath, expandedValue, metaForPath);
-
-          // Skip if explicitly disabled in config
-          if (sensorConfig.enabled === false) {
-            continue;
-          }
-
-          // Auto-discover sensor in Home Assistant (only once per source+path combination)
-          const sensorKey = `${sourceId}_${expandedPath}`;
-          if (!discoveredSensors.has(sensorKey)) {
-            haDiscovery.publishDiscovery(expandedPath, sensorConfig, sourceId, sourceLabel, source, metaForPath);
-            discoveredSensors.add(sensorKey);
-
-            // Get device info for logging
-            const deviceInfo = deviceRegistry.getDevice(sourceId);
-            const deviceName = deviceInfo
-              ? `${deviceInfo.manufacturer} ${deviceInfo.model}`
-              : sourceLabel;
-
-            console.log(`Discovered: ${sensorConfig.name} (${expandedPath}) on ${deviceName}`);
-          }
-
-          // Throttle publishing - max once per second per sensor
-          const publishKey = `${sourceId}_${expandedPath}`;
-          const now = Date.now();
-          const lastPublish = lastPublishTime.get(publishKey) || 0;
-
-          if (now - lastPublish >= PUBLISH_THROTTLE_MS) {
-            // Convert and publish sensor value (meta already fetched above)
-            const haValue = sensorConverter.convertValue(expandedPath, expandedValue, sensorConfig, metaForPath);
-            const stateTopic = haDiscovery.getStateTopic(expandedPath, sourceId);
-            mqttClient.publish(stateTopic, haValue);
-
-            lastPublishTime.set(publishKey, now);
-          }
-        }
-      }
-    }
+    await handleDelta(data);
   } catch (error) {
     console.error('Error processing SignalK delta:', error.message);
   }
@@ -186,46 +106,6 @@ signalKClient.on('error', (error) => {
 signalKClient.on('disconnected', () => {
   console.log('🔌 Disconnected from SignalK');
 });
-
-/**
- * Expand object values into separate path/value pairs
- * E.g., attitude: {yaw, pitch, roll} → attitude.yaw, attitude.pitch, attitude.roll
- * @param {string} path - SignalK path
- * @param {*} value - SignalK value
- * @returns {Array} - Array of {path, value} objects
- */
-function expandObjectPaths(path, value) {
-  // Skip null/undefined
-  if (value === null || value === undefined) {
-    return [{ path, value }];
-  }
-
-  // Special handling for position (already formatted correctly)
-  if (path.includes('position') && typeof value === 'object' && value.latitude && value.longitude) {
-    return [{ path, value }];
-  }
-
-  // If value is a simple object with numeric/string/boolean properties, expand it
-  if (typeof value === 'object' && !Array.isArray(value) && value !== null) {
-    const isSimpleObject = Object.values(value).every(v =>
-      typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean' || v === null
-    );
-
-    if (isSimpleObject) {
-      const expanded = [];
-      for (const [key, val] of Object.entries(value)) {
-        expanded.push({
-          path: `${path}.${key}`,
-          value: val
-        });
-      }
-      return expanded.length > 0 ? expanded : [{ path, value }];
-    }
-  }
-
-  // Default: return as-is
-  return [{ path, value }];
-}
 
 // Graceful shutdown
 function shutdown() {

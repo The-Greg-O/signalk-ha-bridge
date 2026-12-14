@@ -1,4 +1,9 @@
 const http = require('http');
+const { isPosition, isSatellitesInView } = require('./sensor-paths');
+
+// HA MQTT sensors interpret 'None' (including a templated JSON null) as unknown.
+const MISSING = 'None';
+const MAX_STATE_LENGTH = 255;
 
 class SensorConverter {
   constructor(config) {
@@ -228,8 +233,8 @@ class SensorConverter {
       return value;
     }
 
-    // Never round position (lat/lon)
-    if (signalkPath.includes('position')) {
+    // Preserve coordinate and GNSS precision.
+    if (/\.(latitude|longitude|positionDilution)$/.test(signalkPath)) {
       return value;
     }
 
@@ -264,31 +269,36 @@ class SensorConverter {
    * @returns {string} - Converted value for HA
    */
   convertValue(signalkPath, value, sensorConfig, meta = null) {
-    // Handle null/undefined values
-    if (value === null || value === undefined) {
-      return 'unknown';
-    }
-
-    // Handle position (lat/lon object)
-    if (signalkPath.includes('position') && typeof value === 'object' && value.latitude && value.longitude) {
+    if (isPosition(signalkPath)) {
+      const { latitude, longitude } = value ?? {};
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+        return JSON.stringify({ value: null, latitude: null, longitude: null });
+      }
       return JSON.stringify({
-        value: `${value.latitude.toFixed(6)}, ${value.longitude.toFixed(6)}`,
-        latitude: value.latitude,
-        longitude: value.longitude,
+        value: `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`,
+        latitude,
+        longitude,
       });
     }
 
-    // Handle datetime/timestamp
-    if (signalkPath.includes('datetime') || (sensorConfig && sensorConfig.deviceClass === 'timestamp')) {
-      return new Date(value).toISOString();
+    if (isSatellitesInView(signalkPath)) {
+      // Signal K's PGN 129540 converter sends { count, satellites }.
+      const list = Array.isArray(value) ? value : value?.satellites;
+      const count = value?.count ?? (Array.isArray(list) ? list.length : value);
+      return Number.isSafeInteger(count) && count >= 0 ? String(count) : MISSING;
     }
 
-    // Handle numeric values
+    if (value == null || typeof value === 'object' || value === 'unknown' || value === '') {
+      return MISSING;
+    }
+
+    if (signalkPath.includes('datetime') || sensorConfig?.deviceClass === 'timestamp') {
+      const date = new Date(value);
+      return Number.isFinite(date.getTime()) ? date.toISOString() : MISSING;
+    }
+
     if (typeof value === 'number') {
-      // Check if NaN or non-finite
-      if (!isFinite(value)) {
-        return 'unknown';
-      }
+      if (!Number.isFinite(value)) return MISSING;
 
       // RAW MODE: return exactly as received (no conversion, no rounding)
       if (this.config.rawMode) {
@@ -307,17 +317,24 @@ class SensorConverter {
         }
       }
 
+      if (!Number.isFinite(value)) return MISSING;
+
       // Apply smart rounding
       return this.smartRound(value, signalkPath, sensorConfig).toString();
     }
 
-    // Handle objects (convert to JSON string)
-    if (typeof value === 'object') {
-      return JSON.stringify(value);
+    const state = String(value);
+    if (state.length > MAX_STATE_LENGTH) return MISSING;
+    // A provider can also supply an already serialized collection.
+    if (/^\s*[\[{]/.test(state)) {
+      try {
+        JSON.parse(state);
+        return MISSING;
+      } catch {
+        // Ordinary text can start with a bracket.
+      }
     }
-
-    // Handle strings and other types
-    return String(value);
+    return state;
   }
 }
 

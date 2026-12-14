@@ -8,6 +8,10 @@ class MQTTClient extends EventEmitter {
     this.client = null;
   }
 
+  get connected() {
+    return this.client?.connected === true;
+  }
+
   connect() {
     const options = {
       clientId: this.config.mqtt.clientId,

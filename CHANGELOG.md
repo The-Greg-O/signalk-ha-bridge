@@ -5,6 +5,16 @@ All notable changes to the SignalK HA Bridge project will be documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-13
+
+### Fixed
+- Position sensors accept zero latitude and longitude. Missing fixes show as unknown and clear both coordinate attributes. GNSS position dilution and individual coordinates no longer trigger JSON template errors.
+- Next-point latitude and longitude now update alongside the combined position. These separate sensors may appear if you previously received only complete fixes.
+- Satellites in view now shows the count. The bridge drops the changing satellite list to keep it out of Home Assistant history. Unsupported objects and readings over 255 characters show as unknown.
+- Device details now come from the active Signal K provider, including `YD-NMEA2000-udp`. Manufacturer and model names may appear in Home Assistant. Working entity IDs stay the same.
+- Empty and invalid discovery IDs are skipped. Previously rejected sources such as `n2k-output.18` use their numeric address. Old retained topics are left in place.
+- The bridge resends discovery when MQTT reconnects or Home Assistant comes online. Readings resume with fresh Signal K updates.
+
 ## [1.4.0] - 2026-04-10
 
 ### Fixed

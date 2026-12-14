@@ -1,12 +1,39 @@
+const { isPosition } = require('./sensor-paths');
+
+const VALID_ID = /^[a-zA-Z0-9_-]+$/;
+const DISCOVERY_OPTIONS = { qos: 1, retain: true };
+
 class HADiscovery {
   constructor(config, mqttClient, deviceRegistry = null) {
     this.config = config;
     this.mqttClient = mqttClient;
     this.deviceRegistry = deviceRegistry;
+    // Remember desired configs, including sensors first seen while disconnected.
+    this.configs = new Map();
+    const statusTopic = `${config.homeassistant.discoveryPrefix}/status`;
+    mqttClient.on('connected', () => {
+      mqttClient.subscribe(statusTopic);
+      this.replay();
+    });
+    mqttClient.on('message', (topic, payload) => {
+      if (topic === statusTopic && payload.toString() === 'online') this.replay();
+    });
+  }
+
+  replay() {
+    if (!this.mqttClient.connected) return;
+    for (const { topic, payload } of this.configs.values()) {
+      this.mqttClient.publish(topic, payload, DISCOVERY_OPTIONS);
+    }
+  }
+
+  validIds(path, sourceId) {
+    return typeof path === 'string' && VALID_ID.test(this.getSensorId(path)) &&
+      VALID_ID.test(this.getDeviceId(sourceId));
   }
 
   /**
-   * Publish Home Assistant MQTT Discovery message
+   * Register discovery once per topic and return the matching state topic.
    * @param {string} signalkPath - SignalK path (e.g., "navigation.speedOverGround")
    * @param {Object} sensorConfig - Sensor configuration from config.json
    * @param {string} sourceId - N2K source ID (e.g., "3", "35", "43")
@@ -15,9 +42,15 @@ class HADiscovery {
    * @param {Object} meta - SignalK meta object (optional, for raw mode unit labeling)
    */
   publishDiscovery(signalkPath, sensorConfig, sourceId, sourceLabel, source, meta = null) {
+    if (!this.validIds(signalkPath, sourceId)) return null;
+    const stateTopic = this.getStateTopic(signalkPath, sourceId);
+    const existing = this.configs.get(stateTopic);
+    // Dots and underscores can map different paths to the same topic.
+    if (existing) return existing.path === signalkPath ? stateTopic : null;
+
     const sensorId = this.getSensorId(signalkPath);
     const discoveryTopic = this.getDiscoveryTopic(signalkPath, sourceId);
-    const stateTopic = this.getStateTopic(signalkPath, sourceId);
+    const device = this.deviceRegistry?.getDevice(sourceId, source.provider);
     const deviceId = this.getDeviceId(sourceId);
 
     // Build entity name (add " (raw)" suffix if raw_mode is enabled)
@@ -36,13 +69,34 @@ class HADiscovery {
       state_topic: stateTopic,
       device: {
         identifiers: [deviceId],
-        name: this.getDeviceName(sourceId, sourceLabel, source),
-        manufacturer: this.getDeviceManufacturer(sourceId),
-        model: this.getDeviceModel(sourceId, source),
+        name: device ? `${device.manufacturer} ${device.model}` : sourceLabel,
+        manufacturer: device?.manufacturer || 'NMEA 2000',
+        model: device?.model || source.type || 'NMEA 2000 Device',
         via_device: this.config.homeassistant.deviceId,
       },
     };
 
+    // A position is a formatted coordinate pair, even if metadata includes units.
+    if (isPosition(signalkPath)) {
+      discoveryPayload.value_template = '{{ value_json.value }}';
+      discoveryPayload.json_attributes_topic = stateTopic;
+    } else {
+      this.addScalarMetadata(discoveryPayload, sensorConfig, meta);
+    }
+
+    if (sensorConfig.icon) {
+      discoveryPayload.icon = sensorConfig.icon;
+    }
+
+    this.configs.set(stateTopic, { path: signalkPath, topic: discoveryTopic, payload: discoveryPayload });
+    if (this.mqttClient.connected) {
+      this.mqttClient.publish(discoveryTopic, discoveryPayload, DISCOVERY_OPTIONS);
+    }
+    console.log(`Discovered: ${entityName} (${signalkPath}) on ${discoveryPayload.device.name}`);
+    return stateTopic;
+  }
+
+  addScalarMetadata(discoveryPayload, sensorConfig, meta) {
     // Add device_class (only in normal mode for speed/wind/temp)
     // In raw mode, omit device_class so HA doesn't try to convert
     if (!this.config.rawMode && sensorConfig.deviceClass) {
@@ -55,7 +109,6 @@ class HADiscovery {
       if (meta && meta.units) {
         discoveryPayload.unit_of_measurement = meta.units;
       }
-      // No value_template in raw mode - publish raw values
     } else if (sensorConfig.unit) {
       // NORMAL MODE: Use target units (conversions already applied in sensor-converter)
       discoveryPayload.unit_of_measurement = sensorConfig.unit;
@@ -66,24 +119,9 @@ class HADiscovery {
       }
     }
 
-    if (sensorConfig.icon) {
-      discoveryPayload.icon = sensorConfig.icon;
-    }
-
-    // Add state_class for numeric sensors to enable history/statistics
-    // Only add if unit exists and sensor is numeric (not position, not boolean)
-    if (sensorConfig.unit && typeof sensorConfig.unit === 'string' && !this.isComplexSensor(signalkPath)) {
+    if (sensorConfig.unit && typeof sensorConfig.unit === 'string') {
       discoveryPayload.state_class = 'measurement';
     }
-
-    // Add value template for JSON state topics (position)
-    if (this.isComplexSensor(signalkPath)) {
-      discoveryPayload.value_template = '{{ value_json.value }}';
-      discoveryPayload.json_attributes_topic = stateTopic;
-    }
-
-    // Publish discovery message with retain flag
-    this.mqttClient.publish(discoveryTopic, discoveryPayload, { qos: 1, retain: true });
   }
 
   /**
@@ -93,63 +131,6 @@ class HADiscovery {
    */
   getDeviceId(sourceId) {
     return `n2k_src_${sourceId}`;
-  }
-
-  /**
-   * Get device name for a specific N2K source
-   * @param {string} sourceId - N2K source ID
-   * @param {string} sourceLabel - Source label from SignalK
-   * @param {Object} source - Full source object
-   * @returns {string} - Device name
-   */
-  getDeviceName(sourceId, sourceLabel, source) {
-    // Try device registry first for best name
-    if (this.deviceRegistry) {
-      const device = this.deviceRegistry.getDevice(sourceId);
-      if (device && device.manufacturer && device.model) {
-        return `${device.manufacturer} ${device.model}`;
-      }
-    }
-
-    // Use label if available, otherwise use source ID
-    if (sourceLabel && sourceLabel !== `N2K Source ${sourceId}`) {
-      return sourceLabel;
-    }
-    return `N2K Source ${sourceId}`;
-  }
-
-  /**
-   * Get device model from source information
-   * @param {string} sourceId - N2K source ID
-   * @param {Object} source - Source object from SignalK
-   * @returns {string} - Device model
-   */
-  getDeviceModel(sourceId, source = {}) {
-    // Try device registry first
-    if (this.deviceRegistry) {
-      const model = this.deviceRegistry.getModel(sourceId);
-      if (model && model !== 'NMEA 2000 Device') {
-        return model;
-      }
-    }
-
-    // Fallback to source.type
-    if (source && source.type) {
-      return source.type;
-    }
-    return 'NMEA 2000 Device';
-  }
-
-  /**
-   * Get device manufacturer from source information
-   * @param {string} sourceId - N2K source ID
-   * @returns {string} - Device manufacturer
-   */
-  getDeviceManufacturer(sourceId) {
-    if (this.deviceRegistry) {
-      return this.deviceRegistry.getManufacturer(sourceId);
-    }
-    return 'NMEA 2000';
   }
 
   /**
@@ -195,16 +176,6 @@ class HADiscovery {
    */
   getSensorId(signalkPath) {
     return signalkPath.replace(/\./g, '_').replace(/\*/g, 'wildcard');
-  }
-
-  /**
-   * Check if sensor requires complex value handling
-   * @param {string} signalkPath - SignalK path
-   * @returns {boolean}
-   */
-  isComplexSensor(signalkPath) {
-    // Position sensors have lat/lon objects
-    return signalkPath.includes('position');
   }
 }
 
