@@ -1,9 +1,12 @@
 const http = require('http');
+const { EventEmitter } = require('events');
 
-class DeviceRegistry {
+class DeviceRegistry extends EventEmitter {
   constructor(config) {
+    super();
     this.config = config;
     this.devices = new Map();
+    this.byAddress = new Map();
   }
 
   /**
@@ -54,15 +57,13 @@ class DeviceRegistry {
    * @param {Object} sources - Sources object from SignalK API
    */
   parseDevices(sources) {
-    const n2kOutput = sources['n2k-output'];
-    if (!n2kOutput) {
-      console.warn('⚠️  No n2k-output found in SignalK sources');
-      return;
-    }
-
-    for (const [sourceId, sourceData] of Object.entries(n2kOutput)) {
-      if (sourceData.n2k) {
-        const n2k = sourceData.n2k;
+    this.devices.clear();
+    this.byAddress.clear();
+    for (const [provider, entries] of Object.entries(sources)) {
+      if (!entries || typeof entries !== 'object') continue;
+      for (const [sourceId, sourceData] of Object.entries(entries)) {
+        const n2k = sourceData?.n2k;
+        if (!n2k) continue;
         const deviceInfo = {
           sourceId: sourceId,
           manufacturer: n2k.manufacturerCode || n2k['Manufacturer Code'] || 'Unknown',
@@ -73,19 +74,24 @@ class DeviceRegistry {
           productCode: n2k.productCode || n2k['Product Code'] || '',
         };
 
-        this.devices.set(sourceId, deviceInfo);
-        console.log(`  ↳ Source ${sourceId}: ${deviceInfo.manufacturer} ${deviceInfo.model}`);
+        this.devices.set(`${provider}.${sourceId}`, deviceInfo);
+        // An unqualified address is usable only when it identifies one device.
+        this.byAddress.set(sourceId, this.byAddress.has(sourceId) ? null : deviceInfo);
+        console.log(`  ↳ Source ${provider}.${sourceId}: ${deviceInfo.manufacturer} ${deviceInfo.model}`);
       }
     }
+    this.emit('updated');
   }
 
   /**
    * Get device information for a specific N2K source
    * @param {string} sourceId - N2K source ID
+   * @param {string} [provider] - Signal K provider label
    * @returns {Object|null} - Device information or null if not found
    */
-  getDevice(sourceId) {
-    return this.devices.get(sourceId.toString()) || null;
+  getDevice(sourceId, provider) {
+    if (provider) return this.devices.get(`${provider}.${sourceId}`) || null;
+    return this.devices.get(String(sourceId)) || this.byAddress.get(String(sourceId)) || null;
   }
 
   /**
